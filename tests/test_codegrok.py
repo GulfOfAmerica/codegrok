@@ -229,3 +229,93 @@ def test_crossref_error_conditions(tmp_path, monkeypatch):
 
     src_dir.rmdir()
     assert client.post("/crossref", json={"symbol": "myFunc"}).status_code == 404
+
+
+def test_generate_refuses_existing_project_unless_overwrite(tmp_path, monkeypatch):
+    client, src_dir, _ = _client(tmp_path, monkeypatch)
+    payload = {"project_type": "react-flask", "name": "dup"}
+    assert client.post("/generate", json=payload).status_code == 200
+    target = src_dir / "dup" / "backend" / "app.py"
+    target.write_text("# user edits\n", encoding="utf-8")
+
+    res = client.post("/generate", json=payload)
+    assert res.status_code == 409
+    assert "overwrite=true" in res.json()["detail"]
+    assert target.read_text(encoding="utf-8") == "# user edits\n"
+
+    # dry_run still previews an existing project without writing
+    res = client.post("/generate", json={**payload, "dry_run": True})
+    assert res.status_code == 200
+    assert target.read_text(encoding="utf-8") == "# user edits\n"
+
+    res = client.post("/generate", json={**payload, "overwrite": True})
+    assert res.status_code == 200
+    assert "Hello from dup!" in target.read_text(encoding="utf-8")
+
+
+def _seed_and_index(client, src_dir):
+    (src_dir / "a.py").write_text("needle one\n", encoding="utf-8")
+    (src_dir / "b.py").write_text("needle two\n", encoding="utf-8")
+    (src_dir / "c.js").write_text("needle three\n", encoding="utf-8")
+    (src_dir / "d.go").write_text("package main\n", encoding="utf-8")
+    assert client.post("/index").status_code == 200
+
+
+def test_search_offset_pagination(tmp_path, monkeypatch):
+    client, src_dir, _ = _client(tmp_path, monkeypatch)
+    _seed_and_index(client, src_dir)
+    everything = client.post("/search", json={"query": "needle", "limit": 10}).json()
+    assert len(everything) == 3
+    page = client.post("/search", json={"query": "needle", "limit": 10, "offset": 1}).json()
+    assert [h["path"] for h in page] == [h["path"] for h in everything[1:]]
+    beyond = client.post("/search", json={"query": "needle", "limit": 10, "offset": 50}).json()
+    assert beyond == []
+    filtered = client.post(
+        "/search", json={"query": "needle", "ext": "py", "limit": 10, "offset": 1}
+    ).json()
+    assert len(filtered) == 1 and filtered[0]["path"].endswith(".py")
+    assert client.post("/search", json={"query": "needle", "offset": -1}).status_code == 422
+
+
+def test_stats_breakdown_before_and_after_index(tmp_path, monkeypatch):
+    client, src_dir, idx_dir = _client(tmp_path, monkeypatch)
+    res = client.get("/stats")
+    assert res.status_code == 200
+    assert res.json() == {"indexed_documents": 0, "by_language": {}, "by_extension": {}}
+    assert not idx_dir.exists()
+
+    _seed_and_index(client, src_dir)
+    body = client.get("/stats").json()
+    assert body["indexed_documents"] == 4
+    assert body["by_language"] == {"go": 1, "javascript": 1, "python": 2}
+    assert body["by_extension"] == {".go": 1, ".js": 1, ".py": 2}
+
+
+def test_request_id_header_and_health_version(tmp_path, monkeypatch):
+    client, _, _ = _client(tmp_path, monkeypatch)
+    res = client.get("/health")
+    assert res.json()["version"] == main.__version__
+    generated = res.headers.get("x-request-id")
+    assert generated and len(generated) == 32
+
+    res = client.get("/health", headers={"X-Request-ID": "trace-123"})
+    assert res.headers["x-request-id"] == "trace-123"
+
+    res = client.get("/health", headers={"X-Request-ID": "bad id with spaces"})
+    assert res.headers["x-request-id"] != "bad id with spaces"
+    assert len(res.headers["x-request-id"]) == 32
+
+
+def test_request_log_is_json(tmp_path, monkeypatch, caplog):
+    import json as _json
+
+    client, _, _ = _client(tmp_path, monkeypatch)
+    with caplog.at_level("INFO", logger="codegrok"):
+        client.get("/stats")
+    records = [r for r in caplog.records if r.name == "codegrok"]
+    assert records
+    entry = _json.loads(records[-1].getMessage())
+    assert entry["path"] == "/stats"
+    assert entry["status"] == 200
+    assert entry["method"] == "GET"
+    assert "request_id" in entry and "duration_ms" in entry

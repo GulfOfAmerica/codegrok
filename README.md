@@ -106,6 +106,7 @@
 |------------------|--------|-----------------------------------------------------------------|------------------------------------------------------------------------------|
 | `/`              | GET    | Welcome message                                                 | -                                                                            |
 | `/health`        | GET    | Service status, indexed document count, and `ctags` availability | -                                                                            |
+| `/stats`         | GET    | Indexed document count with breakdowns by language and extension | -                                                                            |
 | `/search`        | POST   | Search code with optional `ext` filter, scores, and line matches | `{"query": "function", "ext": ".py", "limit": 5}`                            |
 | `/index`         | POST   | Index source code under `SRC_ROOT`                              | -                                                                            |
 | `/crossref`      | POST   | Cross-reference a symbol via Universal Ctags                    | `{"symbol": "myFunction"}`                                                   |
@@ -124,4 +125,18 @@ python3 -m pip install -r requirements.txt ruff
 ruff check main.py tests
 python3 -m py_compile main.py
 pytest -q
+```
+
+### Round 3 additions
+
+- `GET /stats` returns the indexed document count plus breakdowns by language and file extension.
+- `POST /search` accepts `offset` (0-10000) to page through results.
+- `POST /generate` returns **409 Conflict** if the project directory already exists, instead of silently overwriting files. Pass `"overwrite": true` to replace the generated files. `dry_run` still previews an existing project.
+- Every response carries an `X-Request-ID` header (a valid incoming `X-Request-ID` is echoed), and each request is logged as one JSON line on the `codegrok` logger.
+- `GET /health` includes the service `version`.
+
+```bash
+curl http://localhost:8000/stats
+curl -X POST http://localhost:8000/search -d '{"query": "function", "limit": 5, "offset": 5}' -H "Content-Type: application/json"
+curl -X POST http://localhost:8000/generate -d '{"project_type": "react-flask", "name": "myapp", "overwrite": true}' -H "Content-Type: application/json"
 ```

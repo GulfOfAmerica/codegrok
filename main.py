@@ -1,17 +1,29 @@
+import json
+import logging
 import os
 import re
 import shutil
 import subprocess
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 from whoosh.fields import ID, TEXT, Schema
 from whoosh.index import create_in, exists_in, open_dir
 from whoosh.qparser import QueryParser
 
-app = FastAPI(title="CodeGrok API", description="Source code search and generation engine")
+__version__ = "1.0.0"
+
+app = FastAPI(
+    title="CodeGrok API",
+    description="Source code search and generation engine",
+    version=__version__,
+)
+
+logger = logging.getLogger("codegrok")
 
 # Configuration (resolved dynamically via helpers so env overrides work cleanly)
 SRC_ROOT = os.getenv("SRC_ROOT", "/codegrok/src")
@@ -108,6 +120,7 @@ class SearchQuery(BaseModel):
     query: str = Field(..., min_length=1, max_length=500)
     limit: int = Field(default=10, ge=1, le=100)
     ext: str | None = Field(default=None, max_length=16)
+    offset: int = Field(default=0, ge=0, le=10_000)
 
 
 class CrossRefRequest(BaseModel):
@@ -118,6 +131,7 @@ class ProjectGenerate(BaseModel):
     project_type: str = Field(..., min_length=1, max_length=64)
     name: str = Field(..., min_length=1, max_length=64)
     dry_run: bool = Field(default=False)
+    overwrite: bool = Field(default=False)
 
 
 TEMPLATES: dict[str, dict[str, dict[str, Any]]] = {
@@ -176,6 +190,30 @@ TEMPLATES: dict[str, dict[str, dict[str, Any]]] = {
 }
 
 
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    """Attach a request id and emit a structured JSON access log line."""
+    incoming = request.headers.get("x-request-id", "").strip()
+    request_id = incoming if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", incoming) else uuid.uuid4().hex
+    started = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = round((time.perf_counter() - started) * 1000, 2)
+    response.headers["X-Request-ID"] = request_id
+    logger.info(
+        json.dumps(
+            {
+                "event": "request",
+                "request_id": request_id,
+                "method": request.method,
+                "path": request.url.path,
+                "status": response.status_code,
+                "duration_ms": duration_ms,
+            }
+        )
+    )
+    return response
+
+
 @app.get("/")
 async def root():
     return {"message": "Welcome to CodeGrok! Use /search or /generate to get started."}
@@ -193,6 +231,7 @@ def health_check() -> dict[str, Any]:
 
     return {
         "status": "ok",
+        "version": __version__,
         "indexed_documents": indexed_documents,
         "ctags_installed": _is_ctags_installed(),
         "supported_project_types": sorted(TEMPLATES.keys()),
@@ -211,12 +250,16 @@ def search_code(query: SearchQuery) -> list[dict[str, Any]]:
         ix = ensure_index()
         with ix.searcher() as searcher:
             q = QueryParser("content", ix.schema).parse(cleaned)
-            fetch_limit = None if ext_filter else query.limit
+            fetch_limit = None if (ext_filter or query.offset) else query.limit
+            skipped = 0
             results = searcher.search(q, limit=fetch_limit)
             hits: list[dict[str, Any]] = []
             for hit in results:
                 hit_path = hit["path"]
                 if ext_filter and Path(hit_path).suffix.lower() != ext_filter:
+                    continue
+                if skipped < query.offset:
+                    skipped += 1
                     continue
                 content = hit.get("content", "")
                 hits.append(
@@ -235,6 +278,29 @@ def search_code(query: SearchQuery) -> list[dict[str, Any]]:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Search failed: {exc}") from exc
+
+
+@app.get("/stats")
+def index_stats() -> dict[str, Any]:
+    """Summarize the index: document count and a breakdown by language and extension."""
+    idx_dir = _get_index_dir()
+    by_language: dict[str, int] = {}
+    by_extension: dict[str, int] = {}
+    total = 0
+    if idx_dir.is_dir() and exists_in(str(idx_dir)):
+        ix = open_dir(str(idx_dir))
+        with ix.searcher() as searcher:
+            for fields in searcher.all_stored_fields():
+                total += 1
+                lang = fields.get("language", "unknown")
+                by_language[lang] = by_language.get(lang, 0) + 1
+                ext = Path(fields.get("path", "")).suffix.lower() or "(none)"
+                by_extension[ext] = by_extension.get(ext, 0) + 1
+    return {
+        "indexed_documents": total,
+        "by_language": dict(sorted(by_language.items())),
+        "by_extension": dict(sorted(by_extension.items())),
+    }
 
 
 @app.post("/index")
@@ -347,6 +413,15 @@ async def generate_project(project: ProjectGenerate):
             "files": [rel for rel, _, _ in planned],
             "previews": {rel: rendered for rel, _, rendered in planned},
         }
+
+    if project_dir.exists() and not project.overwrite:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Project directory already exists: {project_dir}. "
+                "Pass overwrite=true to replace generated files, or use dry_run=true to preview."
+            ),
+        )
 
     src_root.mkdir(parents=True, exist_ok=True)
     project_dir.mkdir(parents=True, exist_ok=True)
