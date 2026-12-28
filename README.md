@@ -1,3 +1,5 @@
+[![CodeGrok CI](https://github.com/GulfOfAmerica/codegrok/actions/workflows/ci.yml/badge.svg)](https://github.com/GulfOfAmerica/codegrok/actions/workflows/ci.yml) [![CodeQL Advanced](https://github.com/GulfOfAmerica/codegrok/actions/workflows/codeql.yml/badge.svg)](https://github.com/GulfOfAmerica/codegrok/actions/workflows/codeql.yml)
+
 # CodeGrok
 
 **CodeGrok** is a lightweight, extensible source code search and cross-reference engine designed for developers. Inspired by OpenGrok, CodeGrok focuses on simplifying code navigation, search, and generation of full-stack projects (frontend to endpoint) with a modern, user-friendly interface and a permissive MIT license.
@@ -30,7 +32,7 @@
 
 1. **Clone the Repository**:
    ```bash
-   git clone https://github.com/your-username/codegrok.git
+   git clone https://github.com/GulfOfAmerica/codegrok.git
    cd codegrok
    ```
 
@@ -113,3 +115,12 @@ We welcome contributions! To contribute:
 1. Fork the repository.
 2. Create a feature branch (`git checkout -b feature/my-feature`).
 3. Commit changes (`git commit -m "Add my
+
+## Verification & Tests
+
+```bash
+python3 -m pip install -r requirements.txt ruff
+ruff check main.py tests
+python3 -m py_compile main.py
+pytest -q
+```
