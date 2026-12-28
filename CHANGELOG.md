@@ -4,6 +4,8 @@ All notable changes to CodeGrok are documented here.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-28
+
 ### Added
 - `GET /stats`: indexed document count with breakdowns by language and extension.
 - `offset` pagination parameter on `POST /search`.
