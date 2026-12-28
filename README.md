@@ -102,13 +102,14 @@
 - `vue-express`: Vue.js frontend + Express backend (more to be added).
 
 ### API Endpoints
-| Endpoint         | Method | Description                       | Payload Example                                      |
-|------------------|--------|-----------------------------------|-----------------------------------------------------|
-| `/`              | GET    | Health check                     | -                                                   |
-| `/search`        | POST   | Search code                      | `{"query": "function", "limit": 5}`                 |
-| `/index`         | POST   | Index source code                | -                                                   |
-| `/crossref`      | POST   | Cross-reference a symbol         | `{"symbol": "myFunction"}`                          |
-| `/generate`      | POST   | Generate a new project           | `{"project_type": "react-flask", "name": "myapp"}`  |
+| Endpoint         | Method | Description                                                     | Payload Example                                                              |
+|------------------|--------|-----------------------------------------------------------------|------------------------------------------------------------------------------|
+| `/`              | GET    | Welcome message                                                 | -                                                                            |
+| `/health`        | GET    | Service status, indexed document count, and `ctags` availability | -                                                                            |
+| `/search`        | POST   | Search code with optional `ext` filter, scores, and line matches | `{"query": "function", "ext": ".py", "limit": 5}`                            |
+| `/index`         | POST   | Index source code under `SRC_ROOT`                              | -                                                                            |
+| `/crossref`      | POST   | Cross-reference a symbol via Universal Ctags                    | `{"symbol": "myFunction"}`                                                   |
+| `/generate`      | POST   | Generate a project scaffold (supports `dry_run: true` preview)  | `{"project_type": "react-flask", "name": "myapp", "dry_run": true}`          |
 
 ## Contributing
 We welcome contributions! To contribute:

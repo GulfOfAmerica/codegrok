@@ -21,6 +21,7 @@ CTAGS_PATH = shutil.which("ctags") or shutil.which("universal-ctags") or "ctags"
 MAX_INDEX_FILE_BYTES = 1_048_576  # 1 MiB cap per source file
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
 PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+EXT_FILTER_RE = re.compile(r"^\.?[A-Za-z0-9]{1,15}$")
 
 LANGUAGE_BY_EXT = {
     ".py": "python",
@@ -50,6 +51,41 @@ def _get_index_dir() -> Path:
     return Path(INDEX_DIR).resolve()
 
 
+def _is_ctags_installed() -> bool:
+    if os.path.isabs(CTAGS_PATH):
+        return Path(CTAGS_PATH).is_file() and os.access(CTAGS_PATH, os.X_OK)
+    return shutil.which(CTAGS_PATH) is not None
+
+
+def _normalize_ext(ext: str | None) -> str | None:
+    if ext is None:
+        return None
+    cleaned = ext.strip().lower()
+    if not cleaned:
+        return None
+    if not EXT_FILTER_RE.match(cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid file extension filter (use alphanumeric extension such as 'py' or '.py')",
+        )
+    return cleaned if cleaned.startswith(".") else f".{cleaned}"
+
+
+def _extract_line_matches(content: str, query_text: str, max_matches: int = 5) -> list[dict[str, Any]]:
+    """Return up to max_matches line excerpts matching any query token."""
+    tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9_]+", query_text) if tok]
+    if not tokens:
+        return []
+    matches: list[dict[str, Any]] = []
+    for line_no, line in enumerate(content.splitlines(), start=1):
+        lower_line = line.lower()
+        if any(tok in lower_line for tok in tokens):
+            matches.append({"line": line_no, "text": line.strip()[:240]})
+            if len(matches) >= max_matches:
+                break
+    return matches
+
+
 def ensure_index():
     """Lazily create or open the Whoosh search index."""
     idx_dir = _get_index_dir()
@@ -71,6 +107,7 @@ def _resolve_within(base_dir: Path, *parts: str) -> Path:
 class SearchQuery(BaseModel):
     query: str = Field(..., min_length=1, max_length=500)
     limit: int = Field(default=10, ge=1, le=100)
+    ext: str | None = Field(default=None, max_length=16)
 
 
 class CrossRefRequest(BaseModel):
@@ -80,6 +117,7 @@ class CrossRefRequest(BaseModel):
 class ProjectGenerate(BaseModel):
     project_type: str = Field(..., min_length=1, max_length=64)
     name: str = Field(..., min_length=1, max_length=64)
+    dry_run: bool = Field(default=False)
 
 
 TEMPLATES: dict[str, dict[str, dict[str, Any]]] = {
@@ -143,25 +181,56 @@ async def root():
     return {"message": "Welcome to CodeGrok! Use /search or /generate to get started."}
 
 
+@app.get("/health")
+def health_check() -> dict[str, Any]:
+    """Report service status, indexed document count, and ctags availability."""
+    idx_dir = _get_index_dir()
+    indexed_documents = 0
+    if idx_dir.is_dir() and exists_in(str(idx_dir)):
+        ix = open_dir(str(idx_dir))
+        with ix.searcher() as searcher:
+            indexed_documents = searcher.doc_count()
+
+    return {
+        "status": "ok",
+        "indexed_documents": indexed_documents,
+        "ctags_installed": _is_ctags_installed(),
+        "supported_project_types": sorted(TEMPLATES.keys()),
+    }
+
+
 @app.post("/search")
-def search_code(query: SearchQuery) -> list[dict[str, str]]:
-    """Search indexed code files for a query string."""
+def search_code(query: SearchQuery) -> list[dict[str, Any]]:
+    """Search indexed code files with optional extension filter and line excerpts."""
     cleaned = query.query.strip()
     if not cleaned:
         raise HTTPException(status_code=400, detail="Search query must not be blank")
+    ext_filter = _normalize_ext(query.ext)
+
     try:
         ix = ensure_index()
         with ix.searcher() as searcher:
             q = QueryParser("content", ix.schema).parse(cleaned)
-            results = searcher.search(q, limit=query.limit)
-            return [
-                {
-                    "path": hit["path"],
-                    "language": hit["language"],
-                    "snippet": hit.highlights("content"),
-                }
-                for hit in results
-            ]
+            fetch_limit = None if ext_filter else query.limit
+            results = searcher.search(q, limit=fetch_limit)
+            hits: list[dict[str, Any]] = []
+            for hit in results:
+                hit_path = hit["path"]
+                if ext_filter and Path(hit_path).suffix.lower() != ext_filter:
+                    continue
+                content = hit.get("content", "")
+                hits.append(
+                    {
+                        "path": hit_path,
+                        "language": hit["language"],
+                        "score": round(float(hit.score or 0.0), 4),
+                        "snippet": hit.highlights("content"),
+                        "matches": _extract_line_matches(content, cleaned),
+                    }
+                )
+                if len(hits) >= query.limit:
+                    break
+            return hits
     except HTTPException:
         raise
     except Exception as exc:
@@ -247,7 +316,7 @@ def cross_reference(req: CrossRefRequest):
 
 @app.post("/generate")
 async def generate_project(project: ProjectGenerate):
-    """Generate a new full-stack project scaffold under SRC_ROOT."""
+    """Generate a new full-stack project scaffold under SRC_ROOT (or preview with dry_run=True)."""
     template = TEMPLATES.get(project.project_type)
     if not template:
         raise HTTPException(status_code=400, detail="Unsupported project type")
@@ -259,22 +328,36 @@ async def generate_project(project: ProjectGenerate):
         )
 
     src_root = _get_src_root()
-    src_root.mkdir(parents=True, exist_ok=True)
     project_dir = _resolve_within(src_root, project.name)
-    project_dir.mkdir(parents=True, exist_ok=True)
 
-    created_files: list[str] = []
+    planned: list[tuple[str, Path, str]] = []
     for component in (template["frontend"], template["backend"]):
         comp_dir = _resolve_within(project_dir, component["path"])
-        comp_dir.mkdir(parents=True, exist_ok=True)
         for rel_file_path, content in component["files"].items():
             full_file_path = _resolve_within(comp_dir, rel_file_path)
-            full_file_path.parent.mkdir(parents=True, exist_ok=True)
             rendered = content.replace("__PROJECT_NAME__", project.name)
-            full_file_path.write_text(rendered, encoding="utf-8")
-            created_files.append(str(full_file_path))
+            rel_to_project = f"{component['path']}/{rel_file_path}"
+            planned.append((rel_to_project, full_file_path, rendered))
+
+    if project.dry_run:
+        return {
+            "dry_run": True,
+            "message": f"Dry run: planned {len(planned)} files for {project.name} ({project.project_type})",
+            "project_dir": str(project_dir),
+            "files": [rel for rel, _, _ in planned],
+            "previews": {rel: rendered for rel, _, rendered in planned},
+        }
+
+    src_root.mkdir(parents=True, exist_ok=True)
+    project_dir.mkdir(parents=True, exist_ok=True)
+    created_files: list[str] = []
+    for _, full_file_path, rendered in planned:
+        full_file_path.parent.mkdir(parents=True, exist_ok=True)
+        full_file_path.write_text(rendered, encoding="utf-8")
+        created_files.append(str(full_file_path))
 
     return {
+        "dry_run": False,
         "message": f"Generated {project.name} at {project_dir}",
         "files": created_files,
     }
