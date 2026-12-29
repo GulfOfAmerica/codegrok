@@ -98,9 +98,19 @@ def _extract_line_matches(content: str, query_text: str, max_matches: int = 5) -
     return matches
 
 
+def _check_index_dir(idx_dir: Path) -> None:
+    """Reject an INDEX_DIR that exists but is not a directory."""
+    if idx_dir.exists() and not idx_dir.is_dir():
+        raise HTTPException(
+            status_code=500,
+            detail=f"Index path is not a directory: {idx_dir}. Point INDEX_DIR at a directory.",
+        )
+
+
 def ensure_index():
     """Lazily create or open the Whoosh search index."""
     idx_dir = _get_index_dir()
+    _check_index_dir(idx_dir)
     idx_dir.mkdir(parents=True, exist_ok=True)
     if exists_in(str(idx_dir)):
         return open_dir(str(idx_dir))
@@ -312,6 +322,7 @@ def index_project():
 
     try:
         idx_dir = _get_index_dir()
+        _check_index_dir(idx_dir)
         idx_dir.mkdir(parents=True, exist_ok=True)
         ix = create_in(str(idx_dir), schema)
         writer = ix.writer()
@@ -327,7 +338,7 @@ def index_project():
                 try:
                     if file_path.stat().st_size > MAX_INDEX_FILE_BYTES:
                         continue
-                    content = file_path.read_text(encoding="utf-8", errors="ignore")
+                    content = file_path.read_text(encoding="utf-8-sig", errors="ignore")
                 except OSError:
                     continue
                 writer.add_document(
@@ -376,8 +387,18 @@ def cross_reference(req: CrossRefRequest):
             detail=f"ctags failed with exit code {result.returncode}",
         )
 
-    tags = [line for line in result.stdout.splitlines() if symbol in line]
-    return {"symbol": symbol, "references": tags}
+    tags: list[str] = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            tag = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(tag, dict) and tag.get("name") == symbol:
+            tags.append(line)
+    return {"symbol": symbol, "references": tags, "count": len(tags)}
 
 
 @app.post("/generate")
@@ -394,6 +415,11 @@ async def generate_project(project: ProjectGenerate):
         )
 
     src_root = _get_src_root()
+    if src_root.exists() and not src_root.is_dir():
+        raise HTTPException(
+            status_code=500,
+            detail=f"Source root is not a directory: {src_root}. Point SRC_ROOT at a directory.",
+        )
     project_dir = _resolve_within(src_root, project.name)
 
     planned: list[tuple[str, Path, str]] = []
@@ -414,6 +440,12 @@ async def generate_project(project: ProjectGenerate):
             "previews": {rel: rendered for rel, _, rendered in planned},
         }
 
+    if project_dir.exists() and not project_dir.is_dir():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Project path exists and is not a directory: {project_dir}. Choose a different name.",
+        )
+
     if project_dir.exists() and not project.overwrite:
         raise HTTPException(
             status_code=409,
@@ -423,13 +455,21 @@ async def generate_project(project: ProjectGenerate):
             ),
         )
 
-    src_root.mkdir(parents=True, exist_ok=True)
-    project_dir.mkdir(parents=True, exist_ok=True)
     created_files: list[str] = []
-    for _, full_file_path, rendered in planned:
-        full_file_path.parent.mkdir(parents=True, exist_ok=True)
-        full_file_path.write_text(rendered, encoding="utf-8")
-        created_files.append(str(full_file_path))
+    try:
+        src_root.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        for _, full_file_path, rendered in planned:
+            full_file_path.parent.mkdir(parents=True, exist_ok=True)
+            full_file_path.write_text(rendered, encoding="utf-8")
+            created_files.append(str(full_file_path))
+    except OSError as exc:
+        reason = exc.strerror or str(exc)
+        where = f" ({exc.filename})" if exc.filename else ""
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not write generated project {project.name}: {reason}{where}",
+        ) from exc
 
     return {
         "dry_run": False,

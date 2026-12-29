@@ -319,3 +319,97 @@ def test_request_log_is_json(tmp_path, monkeypatch, caplog):
     assert entry["status"] == 200
     assert entry["method"] == "GET"
     assert "request_id" in entry and "duration_ms" in entry
+
+
+CTAGS_JSON = (
+    '{"_type": "tag", "name": "foo", "path": "/src/a.py", "line": 1}\n'
+    '{"_type": "tag", "name": "foobar", "path": "/src/a.py", "line": 2}\n'
+    '{"_type": "tag", "name": "unrelated", "path": "/src/foo_helpers.py", "line": 1}\n'
+    "not json foo\n"
+    '["foo"]\n'
+)
+
+
+def test_crossref_matches_exact_tag_name_only(tmp_path, monkeypatch):
+    client, _, _ = _client(tmp_path, monkeypatch)
+    fake_proc = MagicMock(returncode=0, stdout=CTAGS_JSON + "\n")
+    with patch("main.subprocess.run", return_value=fake_proc):
+        res = client.post("/crossref", json={"symbol": "foo"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["count"] == 1
+    assert len(body["references"]) == 1
+    assert '"name": "foo"' in body["references"][0]
+
+    with patch("main.subprocess.run", return_value=fake_proc):
+        res = client.post("/crossref", json={"symbol": "missing"})
+    assert res.json()["references"] == []
+    assert res.json()["count"] == 0
+
+
+def test_index_strips_utf8_bom_from_excerpts(tmp_path, monkeypatch):
+    client, src_dir, _ = _client(tmp_path, monkeypatch)
+    (src_dir / "bom.py").write_bytes(b"\xef\xbb\xbfbom_needle = 1\n")
+    assert client.post("/index").status_code == 200
+    hits = client.post("/search", json={"query": "bom_needle"}).json()
+    assert len(hits) == 1
+    assert hits[0]["matches"] == [{"line": 1, "text": "bom_needle = 1"}]
+
+
+def test_index_dir_that_is_a_file_returns_clear_error(tmp_path, monkeypatch):
+    client, src_dir, _ = _client(tmp_path, monkeypatch)
+    (src_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+    blocker = tmp_path / "index-file"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(main, "INDEX_DIR", str(blocker))
+
+    res = client.post("/index")
+    assert res.status_code == 500
+    assert "not a directory" in res.json()["detail"]
+
+    res = client.post("/search", json={"query": "x"})
+    assert res.status_code == 500
+    assert "not a directory" in res.json()["detail"]
+    assert blocker.read_text(encoding="utf-8") == "not a directory"
+
+
+def test_generate_target_that_is_a_file_returns_409(tmp_path, monkeypatch):
+    client, src_dir, _ = _client(tmp_path, monkeypatch)
+    target = src_dir / "asfile"
+    target.write_text("keep me", encoding="utf-8")
+    for overwrite in (False, True):
+        res = client.post(
+            "/generate",
+            json={"project_type": "react-flask", "name": "asfile", "overwrite": overwrite},
+        )
+        assert res.status_code == 409
+        assert "not a directory" in res.json()["detail"]
+    assert target.read_text(encoding="utf-8") == "keep me"
+
+
+def test_generate_src_root_that_is_a_file_returns_clear_error(tmp_path, monkeypatch):
+    client, _, _ = _client(tmp_path, monkeypatch)
+    src_file = tmp_path / "src-file"
+    src_file.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(main, "SRC_ROOT", str(src_file))
+    for dry_run in (False, True):
+        res = client.post(
+            "/generate",
+            json={"project_type": "react-flask", "name": "abc", "dry_run": dry_run},
+        )
+        assert res.status_code == 500
+        assert "Source root is not a directory" in res.json()["detail"]
+
+
+def test_generate_write_failure_returns_clear_error(tmp_path, monkeypatch):
+    client, src_dir, _ = _client(tmp_path, monkeypatch)
+    (src_dir / "blocked").mkdir()
+    (src_dir / "blocked" / "frontend").write_text("file where a directory is needed", encoding="utf-8")
+    res = client.post(
+        "/generate",
+        json={"project_type": "react-flask", "name": "blocked", "overwrite": True},
+    )
+    assert res.status_code == 500
+    detail = res.json()["detail"]
+    assert detail.startswith("Could not write generated project blocked:")
+    assert "frontend" in detail

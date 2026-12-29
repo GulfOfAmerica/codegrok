@@ -116,7 +116,9 @@
 We welcome contributions! To contribute:
 1. Fork the repository.
 2. Create a feature branch (`git checkout -b feature/my-feature`).
-3. Commit changes (`git commit -m "Add my
+3. Commit your changes (`git commit -m "Add my feature"`).
+4. Push to the branch (`git push origin feature/my-feature`).
+5. Open a pull request.
 
 ## Verification & Tests
 
@@ -139,4 +141,15 @@ pytest -q
 curl http://localhost:8000/stats
 curl -X POST http://localhost:8000/search -d '{"query": "function", "limit": 5, "offset": 5}' -H "Content-Type: application/json"
 curl -X POST http://localhost:8000/generate -d '{"project_type": "react-flask", "name": "myapp", "overwrite": true}' -H "Content-Type: application/json"
+```
+
+### Round 4 additions
+
+- `POST /crossref` matches the symbol name exactly and returns a `count` of matches. `foo` no longer also matches `foobar` or file paths containing `foo`.
+- Files that start with a UTF-8 byte-order mark are indexed without it. Re-run `POST /index` after upgrading.
+- Clearer JSON errors when `INDEX_DIR` or `SRC_ROOT` points at a file, when a `/generate` target name is an existing file (409), and when generated files cannot be written.
+
+```bash
+curl -X POST http://localhost:8000/crossref -d '{"symbol": "myFunction"}' -H "Content-Type: application/json"
+# {"symbol": "myFunction", "references": [...], "count": 1}
 ```
