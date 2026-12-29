@@ -15,7 +15,7 @@ from whoosh.fields import ID, TEXT, Schema
 from whoosh.index import create_in, exists_in, open_dir
 from whoosh.qparser import QueryParser
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 app = FastAPI(
     title="CodeGrok API",

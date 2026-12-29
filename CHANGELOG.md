@@ -4,6 +4,8 @@ All notable changes to CodeGrok are documented here.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-28
+
 ### Added
 - `POST /crossref` responses include a `count` field with the number of matching tags.
 - Tests for exact cross-reference matching, BOM stripping, and the new error paths.
